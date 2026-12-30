@@ -1,0 +1,270 @@
+substitutions:
+  external_components_source: "github://jlpan0126/VictronMPPT-ESPHOME@main"
+  lower_devicename: "vtsmartsolar"
+  devicename: "SmartSolar_100_20:"
+  config_version: "v2024.04.02"
+  wifi_fast_connect: "false"  # 有多組 Wi-Fi 時要關閉，否則只會嘗試第一組
+  accuracy: "2"
+
+external_components:
+  - source: ${external_components_source}
+    refresh: 0s
+
+esphome:
+  name: "${lower_devicename}"
+  on_boot:
+    priority: 200.0
+    then:
+      - lambda: |-
+          id(minBv).state = 999;
+          id(maxBv).state = 0;
+
+esp8266:
+  board: d1_mini
+
+wifi:
+  networks:  # 兩組 Wi-Fi，會自動連上找得到的那一組
+    - ssid: !secret wifi_ssid          # 家裡的路由器
+      password: !secret wifi_password
+    - ssid: !secret hotspot_ssid       # 室外量測用的手機熱點
+      password: !secret hotspot_password
+  power_save_mode: none
+  fast_connect: ${wifi_fast_connect}
+  reboot_timeout: 0s
+
+captive_portal:
+
+logger:
+  baud_rate: 0  # 0 = 不從 USB 輸出 log，讓出硬體 UART 給 VE.Direct（D7/D8），避免漏收資料。log 改在網頁右側查看
+  level: INFO
+  esp8266_store_log_strings_in_flash: false
+  logs:
+    victron: ERROR # 不顯示 victron 的「Last transmission too long ago」警告，減少網頁推送量，避免 ESP8266 記憶體不足而重開機
+
+ota:
+  - platform: esphome
+    password: "pass"
+
+web_server:
+  port: 80
+
+debug: # 提供 Heap free 感測器
+  update_interval: 5s
+
+uart:
+  id: uart_bus
+  tx_pin: D8
+  rx_pin: D7
+  baud_rate: 19200
+  stop_bits: 1
+  data_bits: 8
+  parity: NONE
+  rx_buffer_size: 256
+
+victron:
+  id: victron0
+  uart_id: uart_bus
+
+sensor:
+  - platform: victron
+    victron_id: victron0
+
+    yield_total:
+      name: "Yield total"
+      id: yield_total
+      unit_of_measurement: Wh
+      accuracy_decimals: ${accuracy}
+
+    yield_yesterday:
+      name: "Yield yesterday"
+      id: yield_yesterday
+      unit_of_measurement: Wh
+      accuracy_decimals: ${accuracy}
+
+    yield_today:
+      name: "Yield today"
+      id: yt
+      unit_of_measurement: Wh
+      accuracy_decimals: ${accuracy}
+
+    panel_power:
+      name: "Panel power"
+      id: panel_power
+
+    panel_voltage:
+      name: "Panel voltage"
+      id: pv
+
+    battery_voltage:
+      name: "Battery voltage"
+      id: bv
+
+    battery_current:
+      name: "Battery current"
+      id: bc
+
+    day_number:
+      name: "Day sequence number"
+      id: day_number
+      icon: "mdi:calendar-today"
+
+  - platform: template
+    name: "Consumption(Wh)"
+    id: Consumption
+    lambda: |-
+      if (id(bc).state < 0 && id(bv).state > 0) {
+        return abs(id(bc).state * 60 * id(bv).state);
+      }
+      return 0;
+    update_interval: 1s
+    unit_of_measurement: Wh
+    device_class: energy
+
+  - platform: template
+    name: "min_battery_voltage"
+    id: minBv
+    lambda: |-
+      if (id(bv).state < id(minBv).state) {
+        id(minBv).state = id(bv).state;
+      }
+      return id(minBv).state;
+    update_interval: 1s
+    icon: "mdi:battery"
+    unit_of_measurement: V
+    device_class: voltage
+    accuracy_decimals: ${accuracy}
+
+  - platform: template
+    name: "max_battery_voltage"
+    id: maxBv
+    lambda: |-
+      if (id(bv).state > id(maxBv).state) {
+        id(maxBv).state = id(bv).state;
+      }
+      return id(maxBv).state;
+    update_interval: 1s
+    icon: "mdi:battery"
+    unit_of_measurement: V
+    device_class: voltage
+    accuracy_decimals: ${accuracy}
+
+  # ===== 新增：太陽能板電流（MPPT 不提供，用 I = P / V 計算）=====
+  - platform: template
+    name: "Panel current"
+    id: pc
+    unit_of_measurement: A
+    device_class: current
+    accuracy_decimals: 3
+    update_interval: 1s
+    lambda: |-
+      if (isnan(id(pv).state) || isnan(id(panel_power).state) || id(pv).state < 0.5) {
+        return 0;
+      }
+      return id(panel_power).state / id(pv).state;
+
+  # ===== 加分(1)：移動平均（最近 60 秒，每 5 秒更新）=====
+  - platform: copy
+    source_id: panel_power
+    name: "Panel power (60s avg)"
+    filters:
+      - sliding_window_moving_average:
+          window_size: 60
+          send_every: 5
+  - platform: copy
+    source_id: bv
+    name: "Battery voltage (60s avg)"
+    accuracy_decimals: ${accuracy}
+    filters:
+      - sliding_window_moving_average:
+          window_size: 60
+          send_every: 5
+
+  - platform: uptime
+    name: "${devicename} Uptime"
+    id: uptime_s
+    update_interval: 1s
+
+  # ===== 監測用：剩餘記憶體（低於約 10000 bytes 時容易當機重開）=====
+  - platform: debug
+    free:
+      name: "Heap free"
+
+  - platform: wifi_signal
+    name: "${devicename} WiFi Signal"
+    id: wifi_rssi
+    update_interval: 10s
+
+text_sensor:
+  - platform: template
+    name: "${devicename} Uptime (formatted)"
+    lambda: |-
+      uint32_t dur = id(uptime_s).state;
+      int dys = 0;
+      int hrs = 0;
+      int mnts = 0;
+
+      if (dur > 86399) {
+        dys = trunc(dur / 86400);
+        dur = dur - (dys * 86400);
+      }
+      if (dur > 3599) {
+        hrs = trunc(dur / 3600);
+        dur = dur - (hrs * 3600);
+      }
+      if (dur > 59) {
+        mnts = trunc(dur / 60);
+        dur = dur - (mnts * 60);
+      }
+
+      char buffer[50];
+      sprintf(buffer, "%ud %02uh %02um %02us", dys, hrs, mnts, dur);
+      return {buffer};
+    icon: mdi:clock-start
+    update_interval: 1s
+
+# ===== 加分(3)：電池低電壓警示（鉛酸電池 YUASA NP1.2-12）=====
+number: # 網頁上可直接輸入警示電壓
+  - platform: template
+    name: "Low battery threshold"
+    id: low_bv_threshold
+    unit_of_measurement: V
+    min_value: 10.5
+    max_value: 13.0
+    step: 0.1
+    initial_value: 11.8 # 12V 鉛酸電池約 11.8V 以下屬低電量
+    optimistic: true
+    restore_value: true
+
+binary_sensor:
+  - platform: template
+    name: "Low battery alarm"
+    id: low_bv_alarm
+    device_class: problem
+    lambda: |-
+      if (isnan(id(bv).state)) return false;  // 還沒讀到電池電壓時不警示
+      return id(bv).state < id(low_bv_threshold).state;
+    filters:
+      - delayed_on: 10s # 連續低於設定值 10 秒才警示，避免瞬間跳動誤報
+    on_press:
+      - logger.log:
+          level: WARN
+          format: "電池電壓過低！目前 %.2f V，低於設定值 %.2f V"
+          args: ['id(bv).state', 'id(low_bv_threshold).state']
+      - switch.turn_on: alarm_led
+    on_release:
+      - switch.turn_off: alarm_led
+
+switch:
+  - platform: gpio # D1 mini 板上藍色 LED（D4），警示時亮起
+    name: "Alarm LED"
+    id: alarm_led
+    pin:
+      number: D4
+      inverted: true
+    restore_mode: ALWAYS_OFF
+  - platform: restart
+    icon: mdi:reload-alert
+    name: "${devicename} Restart"
+
+  - platform: safe_mode
+    name: "${devicename} Safe mode"
