@@ -1,0 +1,17 @@
+# 真正的 Wi-Fi 密碼，不要上傳
+secrets.yaml
+**/secrets.yaml
+
+# ESPHome 編譯暫存
+.esphome/
+**/.esphome/
+
+# Python
+venv/
+.venv/
+__pycache__/
+
+# 系統檔
+.DS_Store
+Thumbs.db
+desktop.ini
